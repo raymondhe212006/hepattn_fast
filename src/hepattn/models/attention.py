@@ -18,16 +18,23 @@ from torch.nn.attention.flex_attention import BlockMask, _score_mod_signature, f
 from torch.nn.functional import scaled_dot_product_attention
 from torch.nn.attention import SDPBackend, sdpa_kernel
 
+from hepattn.models.custom_attention import custom_attention
 from hepattn.models.norm import NORM_TYPES
 from hepattn.utils.bert_padding import pad_input, unpad_input
 
-ATTN_TYPES = {"torch": scaled_dot_product_attention, "flex": flex_attention, "flash": flash_attn_func, "flash-varlen": flash_attn_varlen_func}
+ATTN_TYPES = {
+    "torch": scaled_dot_product_attention,
+    "flex": flex_attention,
+    "flash": flash_attn_func,
+    "flash-varlen": flash_attn_varlen_func,
+    "custom": custom_attention,
+}
 
 # Which attentiom types support varlen / kv padding
-VARLEN_ATTN_TYPES = ["torch", "flash-varlen"]
+VARLEN_ATTN_TYPES = ["torch", "flash-varlen", "custom"]
 
 # Which attention types support attention masking
-ATTN_MASK_ATTN_TYPES = ["torch", "flex"]
+ATTN_MASK_ATTN_TYPES = ["torch", "flex", "custom"]
 
 # Which attention types support attention biasing
 ATTN_BIAS_ATTN_TYPES = ["torch"]
@@ -38,6 +45,8 @@ WINDOW_ATTN_TYPES = ["flash", "flash-varlen"]
 # For now basically just defines which attention types expect (B, S, H, Dh) instead of (B, H, S, Dh)
 FLASH_ATTN_TYPES = ["flash", "flash-varlen"]
 
+def _pow2_divisor(n, cap):
+    return min(cap, n & -n)
 
 def merge_masks(
     q_mask: Tensor | None, kv_mask: Tensor | None, attn_mask: Tensor | None, q_shape: Size, k_shape: Size, device: torch.device
@@ -384,10 +393,44 @@ class Attention(nn.Module):
             assert isinstance(attn_mask, BlockMask) or attn_mask is None, "Flex attention requires a BlockMask for attention masking."
             assert not kv_mask, "Flex attention with key/value padding masks is not supported yet."
             # Batch size > 1 only supported when no block_mask is provided
+            # if attn_mask is not None:
+            #     assert q.shape[0] == 1, "Flex attention with block_mask currently only supports batch size of 1."
+
+            D = q.shape[-1]
+            N = q.shape[-2]
+            d_pad = (-q.shape[-1]) % 16
+            n_pad = 0
+            m_pad = 0
             if attn_mask is not None:
-                assert q.shape[0] == 1, "Flex attention with block_mask currently only supports batch size of 1."
+                n_pad = attn_mask.shape[2] - q.shape[-2]
+                m_pad = attn_mask.shape[3] - k.shape[-2]
+            if n_pad or d_pad:
+                q = F.pad(q, (0, d_pad, 0, n_pad))
+            if m_pad or d_pad: 
+                k = F.pad(k, (0, d_pad,0, m_pad))
+                v = F.pad(v, (0, d_pad,0, m_pad))
+
+            kernel_options = None
+            if attn_mask is not None:
+                tile_x, tile_y = attn_mask.BLOCK_SIZE
+                if isinstance(tile_x, int) and isinstance(tile_y, int) and (tile_x % 128 or tile_y % 128):
+                    kx = _pow2_divisor(tile_x, 64)
+                    ky = _pow2_divisor(tile_y, 64)
+
+                    m = min(kx, ky)
+
+                    kernel_options = {"BLOCK_M": kx,  "BLOCK_N": ky, "BLOCK_M1": m, "BLOCK_N1": ky, "BLOCK_M2": kx, "BLOCK_N2": m}     
+
             # TODO: Should block_mask be an argument separate from attn_mask to simplify things?
-            out = self.attn(q, k, v, block_mask=attn_mask, score_mod=score_mod)
+            out = self.attn(q, k, v, block_mask=attn_mask, score_mod=score_mod, scale = D ** -0.5, kernel_options= kernel_options)
+
+            if n_pad or d_pad:
+                out = out[..., :N, :D]    
+
+        # Custom CUDA kernel: reads the bool mask and the padding masks directly, no head-dim padding
+        elif self.attn_type == "custom":
+            assert not isinstance(attn_mask, BlockMask)
+            out = self.attn(q, k, v, mask=attn_mask, q_mask=q_mask, kv_mask=kv_mask, scale=q.shape[-1] ** -0.5)
 
         # Standard torch attention
         elif self.attn_type == "torch":
