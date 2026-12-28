@@ -3,6 +3,7 @@ from functools import partial
 import torch
 from torch import Tensor, nn
 from torch.nn.attention.flex_attention import create_block_mask, create_mask
+from torch.utils.checkpoint import checkpoint
 
 from hepattn.flex import relative_position, relative_position_wrapped
 from hepattn.flex.sliding_window import sliding_window_mask, sliding_window_mask_wrapped
@@ -104,6 +105,7 @@ class EncoderLayer(nn.Module):
         hybrid_norm: bool = False,
         dense_kwargs: dict | None = None,
         attn_kwargs: dict | None = None,
+        checkpointing: bool = False,
     ) -> None:
         """Encoder layer: self-attention followed by feed-forward.
 
@@ -121,6 +123,8 @@ class EncoderLayer(nn.Module):
         """
         super().__init__()
 
+        self.checkpointing = checkpointing
+
         attn_kwargs = attn_kwargs or {}
         dense_kwargs = dense_kwargs or {}
 
@@ -136,6 +140,11 @@ class EncoderLayer(nn.Module):
         self.dense = residual(Dense(self.dim, **dense_kwargs), norm=norm, post_norm=dense_post_norm)
 
     def forward(self, x: Tensor, **kwargs) -> Tensor:
+        if self.checkpointing:
+            return checkpoint(self._forward, x, use_reentrant = False,  **kwargs)
+        return self._forward(x, **kwargs)
+    
+    def _forward(self, x, **kwargs):
         return self.dense(self.attn(x, **kwargs))
 
 

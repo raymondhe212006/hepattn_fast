@@ -4,6 +4,9 @@ from typing import Literal
 import torch
 from torch import Tensor, nn
 
+from torch.utils.checkpoint import checkpoint
+
+
 from hepattn.flex.fast_local_ca import build_strided_sliding_window_blockmask 
 from hepattn.flex.local_ca import sliding_window_mask_strided, sliding_window_mask_strided_wrapped, transpose_blockmask
 from hepattn.models.attention import Attention
@@ -66,6 +69,7 @@ class SkipMaskFormerDecoder(_BaseDecoder):
         unmask_all_false: bool = True,
         dynamic_queries: bool = False,
         dynamic_query_source: str | None = None,
+        checkpoint_tasks: list[str] | None = None
     ):
         """MaskFormer decoder that handles multiple decoder layers and task integration.
 
@@ -104,6 +108,8 @@ class SkipMaskFormerDecoder(_BaseDecoder):
         self.unified_decoding = unified_decoding
         self.dynamic_queries = dynamic_queries
         self.dynamic_query_source = dynamic_query_source
+
+        self.checkpoint_tasks = set(checkpoint_tasks or [])
 
         # Only initialize learned queries if not using dynamic queries
         if not dynamic_queries:
@@ -227,6 +233,11 @@ class SkipMaskFormerDecoder(_BaseDecoder):
 
         return query_embed, query_valid
 
+    def _run_task(self, task, x, outputs):
+        if task.name in self.checkpoint_tasks:
+            return checkpoint(task, x, outputs=outputs, use_reentrant=False)
+        return task(x, outputs=outputs)
+    
     def forward(self, x: dict[str, Tensor], input_names: list[str]) -> tuple[dict[str, Tensor], dict[str, dict]]:
         """Forward pass through decoder layers.
 
@@ -293,7 +304,7 @@ class SkipMaskFormerDecoder(_BaseDecoder):
 
                 # Get the outputs of the task given the current embeddings
                 # Pass current layer's outputs so tasks can read from previously executed tasks
-                task_outputs = task(x, outputs=outputs[f"layer_{layer_index}"])
+                task_outputs = self._run_task(task, x, outputs[f"layer_{layer_index}"])
 
                 outputs[f"layer_{layer_index}"][task.name] = task_outputs
 
@@ -399,6 +410,7 @@ class MaskFormerDecoderLayer(nn.Module):
         hybrid_norm: bool = False,
         cross_attn_mode: Literal["softmax", "kmeans"] = "softmax",
         kmeans_kwargs: dict | None = None,
+        checkpointing: bool = False,
     ) -> None:
         """Initialize a MaskFormer decoder layer.
 
@@ -418,6 +430,8 @@ class MaskFormerDecoderLayer(nn.Module):
         self.dim = dim
         self.bidirectional_ca = bidirectional_ca
         self.cross_attn_mode = cross_attn_mode
+
+        self.checkpointing = checkpointing
 
         attn_norm, dense_post_norm, qkv_norm = get_hybrid_norm_config(norm, depth, hybrid_norm, qkv_norm)
 
@@ -441,6 +455,23 @@ class MaskFormerDecoderLayer(nn.Module):
             self.kv_dense = residual(Dense(dim, **dense_kwargs), norm=norm, post_norm=dense_post_norm)
 
     def forward(
+        self,
+        q: Tensor,
+        kv: Tensor,
+        attn_mask: Tensor | None = None,
+        q_mask: Tensor | None = None,
+        kv_mask: Tensor | None = None,
+        query_posenc: Tensor | None = None,
+        key_posenc: Tensor | None = None,
+        attn_mask_transpose: Tensor | None = None,
+        logits: Tensor | None = None,
+    ) -> tuple[Tensor, Tensor]:
+        if self.checkpointing:
+            return checkpoint(self._forward, q, kv, attn_mask, q_mask, kv_mask, query_posenc, key_posenc, attn_mask_transpose, logits,
+        use_reentrant=False)
+        return self._forward(q,kv,attn_mask,q_mask,kv_mask, query_posenc, key_posenc, attn_mask_transpose, logits)
+    
+    def _forward(
         self,
         q: Tensor,
         kv: Tensor,
