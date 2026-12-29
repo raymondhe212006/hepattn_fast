@@ -27,3 +27,6 @@ class MaskLoss(torch.autograd.Function):
     def backward(ctx, g_bce, g_overlap, g_psum, g_tsum):
         q, h, target, hit_pad = ctx.saved_tensors
         scale = ctx.scale
+        dq, dh = _ext().mask_loss_bwd(q, h, target, hit_pad, scale, g_bce, g_overlap, g_psum)
+
+        return dq.to(q.dtype), dh.to(h.dtype), None, None, None

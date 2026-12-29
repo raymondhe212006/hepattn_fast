@@ -1713,7 +1713,7 @@ class CudaObjectHitMaskTask(ObjectHitMaskTask):
             xs_b = xs[i]
             target = targets[self.target_object_hit + "_" + self.target_field][i][valid]
             hit_pad = outputs["hit_valid"][i]
-            bce, overlap, psum, tsum = MaskLoss.forward(mask_tokens[i][valid], xs[i], target, hit_pad, self.logit_scale)
+            bce, overlap, psum, tsum = MaskLoss.apply(mask_tokens[i][valid], xs[i], target, hit_pad, self.logit_scale)
 
             bce_all.append(bce / hit_pad.sum().clamp_min(1))
             dice_all.append(1 - (2 * overlap + 1) / (psum + tsum + 1))
