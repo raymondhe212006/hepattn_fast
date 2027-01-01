@@ -167,9 +167,13 @@ class MaskFormer(nn.Module):
 
         # Get the final outputs
         outputs["final"] = {}
+        run_task = getattr(self.decoder, "_run_task", None)
         for task in self.tasks:
             # Pass outputs dict so tasks can read from previously executed tasks
-            outputs["final"][task.name] = task(x, outputs=outputs["final"])
+            if run_task is None:
+                outputs["final"][task.name] = task(x, outputs=outputs["final"])
+            else:
+                outputs["final"][task.name] = run_task(task, x, outputs["final"])
 
         # store info about the input sort field for each input type
         if self.sorter is not None:

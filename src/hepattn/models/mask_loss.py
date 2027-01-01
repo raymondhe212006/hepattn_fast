@@ -1,3 +1,5 @@
+import importlib.util
+import os
 from pathlib import Path
 import torch
 from torch.utils.cpp_extension import load
@@ -6,13 +8,19 @@ _HERE = Path(__file__).resolve().parent
 _ext_module = None
 
 def _ext():
-    """Compile on the first call, then reuse."""
+    """Load the prebuilt .so if MASK_LOSS_EXT is set, otherwise compile. Cached after the first call."""
     global _ext_module
     if _ext_module is None:
-        _ext_module = load(
-            name="hepattn_mask_loss",
-            sources=[str(_HERE / "mask_loss_binding.cpp"), str(_HERE / "mask_loss_host.cu")],
-        )
+        path = os.environ.get("MASK_LOSS_EXT")
+        if path:
+            spec = importlib.util.spec_from_file_location("hepattn_mask_loss", path)
+            _ext_module = importlib.util.module_from_spec(spec)
+            spec.loader.exec_module(_ext_module)
+        else:
+            _ext_module = load(
+                name="hepattn_mask_loss",
+                sources=[str(_HERE / "mask_loss_binding.cpp"), str(_HERE / "mask_loss_host.cu")],
+            )
     return _ext_module
 
 class MaskLoss(torch.autograd.Function):

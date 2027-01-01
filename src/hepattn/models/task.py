@@ -1641,7 +1641,7 @@ class IncidenceBasedRegressionTask(RegressionTask):
 
 class CudaObjectHitMaskTask(ObjectHitMaskTask):
     def __init__(self, *args, **kwargs):
-        super.__init__(*args, **kwargs)
+        super().__init__(*args, **kwargs)
         self.outputs = ["mask_token"]
 
     def forward(self, x, outputs=None):
