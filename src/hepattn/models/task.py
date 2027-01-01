@@ -9,6 +9,7 @@ from hepattn.models.dense import Dense
 from hepattn.models.loss import cost_fns, loss_fns, mask_focal_loss
 from hepattn.utils.masks import topk_attn
 from hepattn.utils.scaling import FeatureScaler
+from hepattn.models.mask_loss import MaskLoss
 
 # Mapping of loss function names to torch.nn.functional loss functions
 REGRESSION_LOSS_FNS = {
@@ -1606,6 +1607,7 @@ class IncidenceBasedRegressionTask(RegressionTask):
             dim=-1,
         )
 
+        
         charged_inc = incidence * inputs[self.input_constituent + "_is_track"].unsqueeze(1)
         # Use the most weighted track as proxy for charged particles
         charged_inc_top2 = (topk_attn(charged_inc, 2, dim=-2) & (charged_inc > 0)).float()
@@ -1635,3 +1637,87 @@ class IncidenceBasedRegressionTask(RegressionTask):
         proxy_feats = proxy_feats_charged + proxy_feats_neutral
 
         return proxy_feats, is_charged
+
+
+class CudaObjectHitMaskTask(ObjectHitMaskTask):
+    def __init__(self, *args, **kwargs):
+        super().__init__(*args, **kwargs)
+        self.outputs = ["mask_token"]
+
+    def forward(self, x, outputs=None):
+        mask_tokens = self.object_net(x[self.input_object + "_embed"])
+        xs = x[self.input_constituent + "_embed"]
+        if self.constituent_net:
+            xs = self.constituent_net(xs)
+
+        return {
+            "mask_token": mask_tokens,                             
+            "hit_token": xs,
+            "hit_valid": x[self.input_constituent + "_valid"], 
+        }
+    
+    def attn_mask(self, outputs: dict[str, Tensor], threshold: float | None = None) -> dict[str, Tensor]:
+        if not self.mask_attn:
+            return {}
+        
+        mask_tokens = outputs["mask_token"]
+        xs = outputs["hit_token"]
+        thresh = threshold if threshold is not None else self.mask_attention_threshold
+
+        with torch.no_grad():
+            logits = self.logit_scale * torch.einsum("bnc,bmc->bnm", mask_tokens, xs)
+            attn_mask = logits.sigmoid() >= thresh
+            attn_mask &= outputs["hit_valid"].unsqueeze(1)
+
+        return {self.input_constituent: attn_mask}
+
+    def predict(self, outputs: dict[str, Tensor], query_mask: Tensor | None = None) -> dict[str, Tensor]:
+        output = {}
+        mask_tokens = outputs["mask_token"]
+        xs = outputs["hit_token"]
+        with torch.no_grad():
+            logits = self.logit_scale * torch.einsum("bnc,bmc->bnm", mask_tokens, xs)
+            probs = logits.sigmoid()
+            probs = probs * outputs["hit_valid"].unsqueeze(1)
+            valid = probs >= self.pred_threshold
+
+        # Apply query_mask to mark padded query rows as invalid
+        if query_mask is not None:
+            valid = valid & query_mask.unsqueeze(-1)
+
+        output[self.output_object_hit + "_valid_prob"] = probs
+        output[self.output_object_hit + "_valid"] = valid
+
+        return output
+
+    def cost(self, outputs: dict[str, Tensor], targets: dict[str, Tensor]) -> dict[str, Tensor]:
+        mask_tokens = outputs["mask_token"]
+        xs = outputs["hit_token"]
+        with torch.no_grad():
+            logits = self.logit_scale * torch.einsum("bnc,bmc->bnm", mask_tokens, xs).to(torch.float32)
+        return super().cost({self.output_object_hit + "_logit": logits}, targets)
+
+    def loss(
+        self,
+        outputs: dict[str, Tensor],
+        targets: dict[str, Tensor],
+        layer_outputs: dict[str, dict[str, Tensor]] | None = None,
+    ) -> dict[str, Tensor]:
+        mask_tokens = outputs["mask_token"]
+        xs = outputs["hit_token"]
+
+        bce_all, dice_all = [], []
+        for i in range(mask_tokens.shape[0]):
+            valid = targets[self.target_object + "_valid"][i]
+            mask_tokens_b = mask_tokens[i][valid]
+            xs_b = xs[i]
+            target = targets[self.target_object_hit + "_" + self.target_field][i][valid]
+            hit_pad = outputs["hit_valid"][i]
+            bce, overlap, psum, tsum = MaskLoss.apply(mask_tokens[i][valid], xs[i], target, hit_pad, self.logit_scale)
+
+            bce_all.append(bce / hit_pad.sum().clamp_min(1))
+            dice_all.append(1 - (2 * overlap + 1) / (psum + tsum + 1))
+        
+
+        values = {"mask_bce": torch.cat(bce_all), "mask_dice": torch.cat(dice_all)}
+        return {name: weight * values[name].mean() for name, weight in self.losses.items()}

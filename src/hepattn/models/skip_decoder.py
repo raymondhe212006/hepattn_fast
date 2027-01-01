@@ -327,7 +327,8 @@ class SkipMaskFormerDecoder(_BaseDecoder):
                 else:
                     attn_mask = torch.full((batch_size, self.num_queries(x), num_constituents), False, device=x["key_embed"].device)
                     for input_name, task_attn_mask in attn_masks.items():
-                        attn_mask[x[f"key_is_{input_name}"].unsqueeze(1).expand_as(attn_mask)] = task_attn_mask.flatten()
+                        attn_mask[:, :, x[f"key_is_{input_name}"][0]] = task_attn_mask
+                        #attn_mask[x[f"key_is_{input_name}"].unsqueeze(1).expand_as(attn_mask)] = task_attn_mask.flatten()
 
                 attn_mask = attn_mask.detach()
                 # If the attn mask is completely invalid for a given query, allow it to attend everywhere

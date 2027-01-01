@@ -267,7 +267,8 @@ def kl_div_loss(pred_logits, true, mask=None, weight=None, eps=1e-8):  # noqa: A
 # Context manager necessary to overwride global autocast to ensure float32 cost is returned
 # @torch.autocast(device_type="cuda", enabled=False)
 def kl_div_cost(pred_logits, true, eps=1e-8):
-    return (-true[:, None, :] * torch.log(pred_logits[:, :, None] + eps)).mean(-1)
+    with torch.autocast(device_type="cuda", enabled=False):
+        return -torch.log(pred_logits + eps) @ true.transpose(-1, -2) / true.shape[-1]
 
 
 def mask_kl_div_loss(pred_logits, targets, object_valid_mask=None, input_pad_mask=None, sample_weight=None, eps=1e-8):  # noqa: ARG001
